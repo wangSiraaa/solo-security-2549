@@ -7,7 +7,11 @@ import tempfile
 from pathlib import Path
 
 from .lab import Lab
-from .scenarios import run_core_scenario, run_holder_loss_demo
+from .scenarios import (
+    run_core_scenario,
+    run_holder_loss_demo,
+    run_release_package_scenario,
+)
 
 
 def _print_summary(result: dict) -> None:
@@ -37,6 +41,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     demo.add_argument("--keep", action="store_true", help="保留临时目录（默认演示使用固定 runtime 目录）")
 
+    release = sub.add_parser("release", help="交席终态 + 逐段来源 + 外校练习包演示")
+    release.add_argument(
+        "--dir",
+        default=None,
+        help="发布演示运行目录",
+    )
+
     export = sub.add_parser("export", help="从已存在的运行目录导出某校记录")
     export.add_argument("--root", required=True)
     export.add_argument("--school", required=True, choices=["school_a", "school_b"])
@@ -48,6 +59,12 @@ def main(argv: list[str] | None = None) -> int:
         lab = Lab(args.root)
         data = lab.export_school(args.school, args.out)
         print(json.dumps({"exported": args.out, "cards": len(data["student_records"])}, ensure_ascii=False))
+        return 0
+
+    if args.command == "release":
+        release_dir = Path(args.dir) if args.dir else Path("/workspace/runtime/release")
+        run_release_package_scenario(release_dir, log=print)
+        print("\n外校练习包演示通过：合规片段可加载，两类变化都真正改变了交付内容。")
         return 0
 
     # 默认命令也是 demo，方便直接 python -m labbench

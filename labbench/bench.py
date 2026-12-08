@@ -274,7 +274,12 @@ class Bench:
             self._write_sample(seat)
             return self._view(seat)
 
-    def operate_next(self, seat_token: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    def operate_next(
+        self,
+        seat_token: str,
+        *,
+        on_step: Callable[[dict[str, Any], str, str, dict[str, Any]], Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         with self.store.transaction() as data:
             seat = self._authenticate(data, seat_token)
             if seat["status"] != "open":
@@ -291,7 +296,10 @@ class Bench:
             else:
                 seat["events"].append({"at": utc_now(), "event": "step_completed", "code": event["code"]})
             self._write_sample(seat)
-            return event, self._view(seat)
+        # 在文件锁之外记录来源凭证，避免与台账锁嵌套；失败不吞掉已完成工序。
+        if on_step is not None:
+            on_step(seat, op["operation_id"], seat["seat_id"], event)
+        return event, self._view(seat)
 
     def interrupt_operation(self, seat_token: str, reason: str = "manual_interrupt") -> dict[str, Any]:
         with self.store.transaction() as data:
@@ -549,6 +557,14 @@ class Bench:
                         if op and op.get("status") == "interrupted" and abandon_interrupted:
                             result_kind = "abandoned_interrupted"
                             op["status"] = "abandoned"
+                            # 明确放弃时，本席已开出的未结交席回单必须一并结清；
+                            # 否则样件会一直是“待领”，后续接手凭据也仍然悬空。
+                            for receipt_id in seat.get("handoff_receipt_ids", []):
+                                receipt = data["handoff_receipts"].get(receipt_id)
+                                if receipt and receipt.get("status") == "unsettled":
+                                    receipt["status"] = "abandoned"
+                                    receipt["settled_at"] = utc_now()
+                                    receipt["settled_reason"] = "issuing_seat_abandoned"
                         receipt = receipt_book.issue("seat.exit", result_kind)
                         seat["status"] = "closed"
                         seat["closed_at"] = utc_now()

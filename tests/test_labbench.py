@@ -6,15 +6,103 @@ import unittest
 from pathlib import Path
 
 from labbench.errors import AuthorizationDenied, BindingMismatch, InvalidStateError
-from labbench.identity import HolderDevice
 from labbench.lab import Lab
 from labbench.scenarios import (
     issue_correct_bundle,
     issue_presence_only,
     run_core_scenario,
     run_holder_loss_demo,
+    run_release_package_scenario,
 )
 from labbench.store import new_id
+from labbench.release import (
+    DETAIL_COARSE,
+    DETAIL_PRECISE,
+    USAGE_PENDING,
+    USAGE_PRESERVE,
+    USAGE_RETEACH,
+    assert_practice_package,
+    classify_usage,
+    find_forbidden,
+)
+
+
+class UsageClassificationTests(unittest.TestCase):
+    def test_settled_step_is_reteachable(self) -> None:
+        cert = {"available_details": [DETAIL_COARSE, DETAIL_PRECISE], "usage_override": None}
+        self.assertEqual(classify_usage(cert, lambda _c: "settled"), USAGE_RETEACH)
+
+    def test_unsettled_or_unknown_step_is_still_pending(self) -> None:
+        cert = {"available_details": [DETAIL_COARSE], "usage_override": None}
+        for state in ("pending", "active", "unknown"):
+            self.assertEqual(
+                classify_usage(cert, lambda _c, s=state: s), USAGE_PENDING,
+                "未结清/未知的片段必须 fail-closed 为待领",
+            )
+
+    def test_segment_without_reusable_detail_is_preserve_trace(self) -> None:
+        cert = {"available_details": [], "usage_override": None}
+        self.assertEqual(classify_usage(cert, lambda _c: "settled"), USAGE_PRESERVE)
+
+    def test_explicit_override_wins(self) -> None:
+        cert = {"available_details": [DETAIL_PRECISE], "usage_override": USAGE_PENDING}
+        self.assertEqual(classify_usage(cert, lambda _c: "settled"), USAGE_PENDING)
+
+
+class ReleasePackageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.result = run_release_package_scenario(Path(self._td.name) / "release")
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_all_settled_steps_are_reteachable(self) -> None:
+        self.result["authority"].state_resolver  # bound resolver
+        for cert in self.result["segments"]:
+            self.assertEqual(
+                classify_usage(cert, self.result["authority"].state_resolver), USAGE_RETEACH
+            )
+
+    def test_packages_are_practice_not_completion_and_leak_nothing(self) -> None:
+        for pkg in (self.result["pkg_a"], self.result["pkg_b"]):
+            assert_practice_package(pkg)
+            self.assertEqual(find_forbidden(pkg, self.result["forbidden"]), [])
+
+    def test_positions_registered_as_completion_are_rejected(self) -> None:
+        fake = dict(self.result["pkg_a"])
+        fake.pop("artifact_kind", None)
+        fake["card_id"] = "card_x"
+        with self.assertRaises(Exception):
+            assert_practice_package(fake)
+
+    def test_school_a_gets_coarse_and_school_b_gets_precise(self) -> None:
+        self.assertTrue(all(s["detail"] == DETAIL_COARSE for s in self.result["pkg_a"]["segments"]))
+        self.assertTrue(all(s["detail"] == DETAIL_PRECISE for s in self.result["pkg_b"]["segments"]))
+
+    def test_pending_change_removes_segment_from_real_download_and_refetch(self) -> None:
+        pending = self.result["download_a_reduced"]["segments"]
+        refetched = self.result["refetch_b_reduced"]["segments"]
+        self.assertEqual(len(pending), 3)
+        self.assertEqual(len(refetched), 3)
+        target_alias = self.result["segments"][1]["release_alias"]
+        self.assertNotIn(target_alias, [s["release_segment"] for s in pending])
+        self.assertNotIn(target_alias, [s["release_segment"] for s in refetched])
+
+    def test_narrowed_recipient_permission_removes_precise_from_real_download(self) -> None:
+        narrowed = self.result["download_b_narrow"]["segments"]
+        self.assertTrue(all(s["detail"] == DETAIL_COARSE for s in narrowed))
+        self.assertNotEqual(len(narrowed), len(self.result["pkg_b"]["segments"]),
+                            "收窄许可应当真正改变交付内容")
+
+    def test_expired_precise_license_falls_back_to_coarse(self) -> None:
+        self.assertTrue(
+            all(s["detail"] == DETAIL_COARSE for s in self.result["expired_download"]["segments"])
+        )
+
+    def test_issued_b_cache_stays_verifiable(self) -> None:
+        report = self.result["authority"].verify_issued(self.result["pkg_b"])
+        self.assertTrue(report["ok"])
 
 
 class CoreScenarioTests(unittest.TestCase):

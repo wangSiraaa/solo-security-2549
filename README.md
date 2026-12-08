@@ -19,7 +19,7 @@
 或分别运行：
 
 ```bash
-# 9 个单元/安全属性测试
+# 单元/安全属性/发布分类测试
 python3 -m unittest discover -s tests -v
 
 # 完整剧情：持卡器模式 + 持卡器遗失补绑
@@ -31,6 +31,9 @@ python3 -m labbench demo --mode registry --dir runtime/registry-demo
 # 两种模式都跑
 python3 -m labbench demo --mode both --dir runtime/demo
 
+# 练习材料发布：交席终态 + 逐段来源 + 外校练习包
+python3 -m labbench release --dir runtime/release
+
 # 根目录便捷脚本
 python3 demo.py
 ```
@@ -39,6 +42,12 @@ python3 demo.py
 
 ```text
 全部演示与内置断言通过。
+```
+
+练习材料发布剧情（`release` 子命令）会打印：
+
+```text
+外校练习包演示通过：合规片段可加载，两类变化都真正改变了交付内容。
 ```
 
 各校有权看到的记录分别写到：
@@ -139,8 +148,9 @@ labbench/
   identity.py    # School、HolderDevice、模拟 ProofOracle、Registry
   privacy.py     # 最小公开回单簿
   bench.py       # 实验台策略、开席/操作/中断/交席/接手/退席状态机
+  release.py     # 逐段发布来源证明、外校练习包生成/下载/重取、安全导入接口
   lab.py         # 参与方装配、发证、换卡、学校导出
-  scenarios.py   # 题目完整剧情、攻击用例、隐私审计、遗失演示
+  scenarios.py   # 题目完整剧情、攻击用例、隐私审计、遗失/发布演示
   cli.py         # python -m labbench ...
 tests/
   test_labbench.py
@@ -183,7 +193,31 @@ handoff_code, receipt = lab.bench_a.create_handoff_receipt(token, "bench_b")
 
 ---
 
-## 5. 安全边界与后续生产化
+## 5. 练习材料发布：逐段来源、外校练习包与两类变化
+
+`labbench/release.py` + `run_release_package_scenario()` 处理“未做完的练习测量，哪些片段能进外校样件包”这一段，规则如下：
+
+1. **先恢复正确交席终态。** 旧台主动放弃并 `exit_seat(..., abandon_interrupted=True)` 时，本席此前开出的未结交席回单会被**结清**（`abandoned`），不再长期“待领”；凭该回单再去接手会失败。修复前的失败场景见 `known_issues/released.py`（`ABANDONED_HANDOFF_PENDING`）。
+2. **旧台逐段留来源与用途证明。** 每完成一道工序，`ReleaseAuthority.record_step()` 记下原始读数、来源台/席/操作号与时间戳，并按交席台账把该段判为 `reteach`（已结清可再教学）、`pending`（仍待领）或 `preserve_trace`（只留原迹）。判定 **fail-closed**：找不到结清回单即按待领。
+3. **原字段只留在本台。** 来源台号、席位号、操作号、交接码、精确时间戳、学号/卡号/姓名统称“未获准原字段”，经字段级抑制与概略值分档后才对外。包、索引、下载/重取内容、提示都会做同一 `find_forbidden` 扫描；命中即整包拒绝发出，且只报处数、不回显原文。
+4. **外校发件端按三方约束现场生成。** 有效展示等级 = `min(发件展示等级, 收件校许可等级)`；精密段带 `precise_until`，过期自动回落概略。再叠加收件校 `allowed_usages` 与 `allowed_deid_effects`。因此同一包在不同许可下真的会得到不同片段。
+5. **下载与重取是实时复核，不是回放旧内容。** `download()` / `refetch()` 都按**当下**片段状态与**当下**许可重新筛选；`refetch` 递增 `revision`。已寄出缓存可由 `verify_issued()` / `SafeImportInterface.verify_cache()` 复核摘要，仍可审计。
+6. **练习包永不被当作结业记录。** 包带 `artifact_kind=practice_material`、`not_a_completion_record=true`；`assert_practice_package()` / `is_completion_record()` 在导入时把关，结业样式的包会被拒。
+
+**方案选择（题目“交一种方案即可”）。** 选择**“可预编窄片段 + 收件时按课程/授权现场生成”的混合**：
+
+- 概略包可提前预编、先供安全导入接口（“一只安全导入接口先给概略包使用”），不占用另一校的提前备课时间；
+- 精密段**不预编**，等许可到达时按课程与授权现场生成；许可只剩一刻时由 `precise_until` 自动回落概略，既不会误发精密、也不会堵住早到的学校；
+- 晚来的精密段通过 `refetch()` 生成新修订，已寄发的旧缓存仍可 `verify_issued()` 复核。
+
+`run_release_package_scenario()` 末尾的两条“变化真正影响包”的演示：
+
+- **变化一**：把一截 `set_usage(..., "pending")` 改回“仍待交”，随后 `download()` 与 `refetch()` 的真实包都只剩 3 段，索引同步剔除；
+- **变化二**：把收件校许可 `max_detail` 收窄到概略，同一下载只剩概略段（且段数与精密时不同）。
+
+---
+
+## 6. 安全边界与后续生产化
 
 当前存储中的 `*_secret`、席位能力串和交接码是本地模拟能力凭证；运行目录权限设为 `0600`，但不应把 `runtime/` 公开或提交。
 

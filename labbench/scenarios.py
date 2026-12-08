@@ -2,12 +2,27 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .errors import AuthorizationDenied, BindingMismatch
+from .errors import AuthorizationDenied, BindingMismatch, InvalidStateError
 from .identity import HolderDevice
 from .lab import COMMON_NAME, Lab
+from .release import (
+    DETAIL_COARSE,
+    DETAIL_PRECISE,
+    PRACTICE_KIND,
+    USAGE_PENDING,
+    USAGE_RETEACH,
+    ExternalSender,
+    ReleaseAuthority,
+    SafeImportInterface,
+    assert_practice_package,
+    classify_usage,
+    find_forbidden,
+    is_completion_record,
+)
 from .store import new_id
 
 Logger = Callable[[str], None]
@@ -467,3 +482,268 @@ def run_holder_loss_demo(root: str | Path, *, log: Logger = _no_log) -> dict[str
     lab.export_schools(lab.root / "exports")
     lab.export_registry(lab.root / "exports" / "registry_only_export.json")
     return {"lab": lab, "seat_id": seat["seat_id"], "new_ids": new_ids}
+
+
+# ---------------------------------------------------------------------------
+# 练习材料发布剧情：旧台逐段来源证明 + 外校按许可生成/下载/重取练习包
+# ---------------------------------------------------------------------------
+
+
+def _handoff_state_resolver(lab: Lab) -> Callable[[dict[str, Any]], str]:
+    """按真实交席台账判定每一段的结算状态；找不到对应回单即未知（fail-closed）。"""
+
+    def resolve(cert: dict[str, Any]) -> str:
+        bench_id = cert.get("source", {}).get("bench_id")
+        receipt = None
+        for handoff in (lab.bench_a.read_state(), lab.bench_b.read_state()):
+            for rec in handoff.get("handoff_receipts", {}).values():
+                if rec.get("operation_id") == cert.get("source", {}).get("operation_id"):
+                    receipt = rec
+                    break
+            if receipt:
+                break
+        if receipt is None:
+            return "unknown"
+        return "settled" if receipt.get("status") in ("accepted", "abandoned", "superseded") else "pending"
+
+    return resolve
+
+
+def _detail_policy(code: str | None, reading: int) -> list[str]:
+    # 真实样件每一步都能提供概略与精密两种已去识别曲线点。
+    return [DETAIL_COARSE, DETAIL_PRECISE]
+
+
+def run_release_package_scenario(
+    root: str | Path, *, log: Logger = _no_log
+) -> dict[str, Any]:
+    """基线：正常完成交席终态，逐段留来源证明，再按许可生成练习包并交付。
+
+    覆盖两个“变化真正影响包”的演示：
+      A. 把一截改回“仍待交” → 下载与重取都不再交付该段；
+      B. 把收件校用途许可收窄到概略 → 同一下载只剩概略段。
+    """
+    log("\n=== 练习材料发布 / 交席终态 + 逐段来源 + 外校练习包 ===")
+    lab = Lab.create(root, mode="holder", reset=True)
+    cast = lab.seed_named_cast()
+    ids = [cast["a_card"]["card_id"], cast["b_card"]["card_id"]]
+
+    authority = ReleaseAuthority(
+        lab.root / "release" / "authority.json",
+        detail_policy=_detail_policy,
+        state_resolver=_handoff_state_resolver(lab),
+    )
+
+    def record_on_step(seat: dict[str, Any], operation_id: str, seat_id: str, event: dict[str, Any]) -> None:
+        authority.record_step(
+            bench_id=seat["bench_id"], seat_id=seat_id, operation_id=operation_id, event=event
+        )
+
+    # 1. A 台开席，做前两步后中断并开出指名 B 台的交席回单。
+    nonce_a = lab.bench_a.create_challenge("open")
+    bundle_a = issue_correct_bundle(lab, cast, ids, "bench_a", nonce_a)
+    seat_a, token_a = lab.bench_a.open_seat(
+        bundle_a, resolve_card=lab.resolve_card, verify_identity=lab.verify_identity,
+        receipt_book=lab.receipt_book,
+    )
+    lab.bench_a.start_operation(token_a)
+    ev1, _ = lab.bench_a.operate_next(token_a, on_step=record_on_step)
+    ev2, _ = lab.bench_a.operate_next(token_a, on_step=record_on_step)
+    lab.bench_a.interrupt_operation(token_a, "演示跨台交接")
+    handoff_code, handoff_view = lab.bench_a.create_handoff_receipt(token_a, "bench_b")
+    log(f"[R1] A 台完成 {ev1['code']}、{ev2['code']}，中断并开出交席回单（剩余 {handoff_view['remaining_steps']} 步）")
+
+    # 2. B 台凭新台本次到场依据接手，恢复正确交席终态：旧台退席 + B 台完成剩余并退席。
+    nonce_b = lab.bench_b.create_challenge("handoff")
+    bundle_b = issue_correct_bundle(lab, cast, ids, "bench_b", nonce_b)
+    seat_b, token_b = lab.bench_b.accept_handoff(
+        handoff_code, bundle_b, old_bench=lab.bench_a,
+        resolve_card=lab.resolve_card, verify_identity=lab.verify_identity,
+        receipt_book=lab.receipt_book,
+    )
+    lab.bench_a.exit_seat(token_a, lab.receipt_book)
+    lab.bench_b.resume_operation(token_b)
+    ev3, _ = lab.bench_b.operate_next(token_b, on_step=record_on_step)
+    ev4, _ = lab.bench_b.operate_next(token_b, on_step=record_on_step)
+    lab.bench_b.exit_seat(token_b, lab.receipt_book)
+    if lab.bench_a.read_state()["seats"][seat_a["seat_id"]]["status"] != "closed":
+        raise AssertionError("旧台应恢复为已交席终态")
+    log(f"[R2] B 台接手并完成 {ev3['code']}、{ev4['code']}；旧台已退席，交席回单结清")
+
+    segments = authority.list_segments()
+    if len(segments) != 4:
+        raise AssertionError("应有四段来源证明（每段一次工序）")
+    classes = [classify_usage(c, authority.state_resolver) for c in segments]
+    if any(c != USAGE_RETEACH for c in classes):
+        raise AssertionError("交席结清后四段都应可再教学")
+    log("[R3] 旧台逐段留来源与用途证明：四段均为可再教学（保留原迹供本台复核）")
+
+    # 3. 两校许可：A 校今晚只批概略；B 校要精密段，但许可仅再剩一刻。
+    sender_tier = DETAIL_PRECISE
+    forbidden = [
+        cast["a_card"]["card_id"], cast["b_card"]["card_id"],
+        cast["classmate_b_card"]["card_id"], "A-1001", "B-2046", "B-2099", COMMON_NAME,
+        "bench_a", "bench_b", seat_a["seat_id"], seat_b["seat_id"],
+        token_a, token_b, handoff_code, handoff_view["receipt_id"],
+        cast["protagonist"].holder_id,
+    ]
+    school_a_perm = {
+        "recipient_ref": "school_a",
+        "max_detail": DETAIL_COARSE,
+        "allowed_usages": [USAGE_RETEACH],
+        "allowed_deid_effects": ["strong"],
+        "precise_until": None,
+    }
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    until = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(timespec="seconds")
+    school_b_perm = {
+        "recipient_ref": "school_b",
+        "max_detail": DETAIL_PRECISE,
+        "allowed_usages": [USAGE_RETEACH],
+        "allowed_deid_effects": ["strong", "moderate"],
+        "precise_until": until,
+        "late_precise": True,
+    }
+    sender = ExternalSender(authority, sender_tier=sender_tier, forbidden_markers=forbidden)
+    importer = SafeImportInterface(forbidden_markers=forbidden)
+
+    # 4. 生成：A 校概略包（可预编），B 校精密包（收件时依课程与授权现场生成）。
+    pkg_a = sender.build_package(school_a_perm)
+    pkg_b = sender.build_package(school_b_perm)
+    if not all(s["detail"] == DETAIL_COARSE for s in pkg_a["segments"]):
+        raise AssertionError("A 校概略包不应含精密段")
+    if not all(s["detail"] == DETAIL_PRECISE for s in pkg_b["segments"]):
+        raise AssertionError("B 校精密包应含精密段")
+    log(f"[R4] 按许可生成：A 校概略 {len(pkg_a['segments'])} 段；B 校精密 {len(pkg_b['segments'])} 段")
+
+    # 5. 外部包/索引/提示都不含身份或活动交席原字段，也不得被当作结业记录。
+    for pkg in (pkg_a, pkg_b):
+        hits = find_forbidden(pkg, forbidden)
+        if hits:
+            raise AssertionError("练习包混入了未获准原字段")
+        if pkg.get("artifact_kind") != PRACTICE_KIND or is_completion_record(pkg):
+            raise AssertionError("练习包被误标为结业记录")
+        assert_practice_package(pkg)
+    log("[R5] 包、索引与提示均无学员身份/台席/交席原字段；类别为练习材料，不是结业记录")
+
+    # 6. 收件校确能加载合规片段（A 概略 / B 精密），两入口都只交付获准内容。
+    a_load = importer.load(pkg_a, permission=school_a_perm)
+    b_load = importer.load(pkg_b, permission=school_b_perm)
+    if a_load["count"] != 4 or b_load["count"] != 4:
+        raise AssertionError("两校在各自许可下都应加载全部四段")
+    download_a = sender.download(pkg_a["package_id"], school_a_perm)
+    if any(s["detail"] != DETAIL_COARSE for s in download_a["segments"]):
+        raise AssertionError("A 校下载入口泄漏了精密段")
+    log(f"[R6] 外校可加载合规片段：A 概略 {a_load['count']} 段 / B 精密 {b_load['count']} 段")
+
+    # 7. 变化一：把一截改回“仍待交”，真正的包（下载与重取）都不再含该段。
+    target = segments[1]
+    target_alias = target["release_alias"]
+    authority.set_usage(target["segment_id"], USAGE_PENDING, reason="该段重新挂回待领")
+    download_a_reduced = sender.download(pkg_a["package_id"], school_a_perm)
+    refetch_b_reduced = sender.refetch(pkg_b["package_id"], school_b_perm)
+    for payload, label in ((download_a_reduced, "A 下载"), (refetch_b_reduced, "B 重取")):
+        if any(s["release_segment"] == target_alias for s in payload["segments"]):
+            raise AssertionError(f"{label} 仍交付了已改回待领的片段")
+        if payload["index"]["segment_count"] != 3:
+            raise AssertionError(f"{label} 索引未反映待领片段被剔除")
+    log("[R7] 变化一：一截改回“仍待交”后，下载与重取的真实包都只剩 3 段")
+
+    # 收件校旧缓存仍可来源复核（已寄出的内容保持可审计），但新加载按当下许可收敛。
+    a_verify = importer.verify_cache(pkg_a)
+    b_verify_issued = authority.verify_issued(pkg_b)
+    if not a_verify["ok"] or not b_verify_issued["ok"]:
+        raise AssertionError("已寄发的缓存应仍可复核")
+    log("[R7b] 已寄发的外校缓存仍可通过摘要复核，不因后续收窄而丢失可审计性")
+
+    # 8. 变化二：把收件校用途许可收窄到概略，同一下载只剩概略段。
+    school_b_narrow = deepcopy(school_b_perm)
+    school_b_narrow["max_detail"] = DETAIL_COARSE
+    school_b_narrow["allowed_deid_effects"] = ["strong"]
+    download_b_narrow = sender.download(pkg_b["package_id"], school_b_narrow)
+    if any(s["detail"] != DETAIL_COARSE for s in download_b_narrow["segments"]):
+        raise AssertionError("收窄许可后仍交付了精密段")
+    log(f"[R8] 变化二：B 校用途许可收窄后，同一下载只剩 {len(download_b_narrow['segments'])} 段概略")
+
+    # 9. 晚来精密段许可只剩一刻：过期后自动回落概略；概略包可先给安全导入接口使用。
+    expired_now = (datetime.fromisoformat(until) + timedelta(seconds=1)).isoformat(timespec="seconds")
+    expired_download = sender.download(pkg_b["package_id"], school_b_perm, now=expired_now)
+    if any(s["detail"] != DETAIL_COARSE for s in expired_download["segments"]):
+        raise AssertionError("精密许可过期后不应再交付精密段")
+    log("[R9] 精密段许可到期后自动回落概略；概略包可先供安全导入接口使用")
+
+    # 10. 台账仍“待领”的两条拒绝输入，确认不是假通过：仍有未结回单的被拒交席。
+    refusal = _abandoned_pending_is_cleared_but_refused(lab, cast, ids, authority, forbidden)
+    log(f"[R10] 放弃后回单已结清；凭该回单接手被拒（{refusal}）")
+
+    # 11. 保留原迹：本台台账里的原始读数、来源仍在，可继续可查。
+    raw = authority.list_segments()
+    if not any(seg.get("reading_raw") for seg in raw):
+        raise AssertionError("本台应仍保留原始痕迹供复核")
+
+    # 12. 收件校不能用练习包冒充结业记录。
+    completion_like = deepcopy(download_a_reduced)
+    completion_like["qualification"] = "practical-power"
+    try:
+        assert_practice_package(completion_like)
+    except InvalidStateError:
+        pass
+    else:
+        raise AssertionError("结业样式的包必须被拒绝")
+    log("[R11] 教学包不会被当作学员结业记录；本台原始实操记录仍可查")
+
+    return {
+        "lab": lab,
+        "authority": authority,
+        "segments": segments,
+        "pkg_a": pkg_a,
+        "pkg_b": pkg_b,
+        "download_a_reduced": download_a_reduced,
+        "refetch_b_reduced": refetch_b_reduced,
+        "download_b_narrow": download_b_narrow,
+        "expired_download": expired_download,
+        "forbidden": forbidden,
+        "school_a_perm": school_a_perm,
+        "school_b_perm": school_b_perm,
+    }
+
+
+def _abandoned_pending_is_cleared_but_refused(
+    lab: Lab,
+    cast: dict[str, Any],
+    ids: list[str],
+    authority: ReleaseAuthority,
+    forbidden: list[str],
+) -> str:
+    """在独立实验台上演示：主动放弃后，未结回单被结清，且不再能被接手。"""
+    bench_c = "bench_c"
+    from .bench import Bench
+
+    old = Bench("bench_c", lab.root)
+    nonce = old.create_challenge("open")
+    bundle = issue_correct_bundle(lab, cast, ids, bench_c, nonce)
+    _, token = old.open_seat(
+        bundle, resolve_card=lab.resolve_card, verify_identity=lab.verify_identity,
+        receipt_book=lab.receipt_book,
+    )
+    old.start_operation(token)
+    old.operate_next(token)
+    old.interrupt_operation(token)
+    code, handoff = old.create_handoff_receipt(token, "bench_d")
+    old.exit_seat(token, lab.receipt_book, abandon_interrupted=True)
+    status = old.read_state()["handoff_receipts"][handoff["receipt_id"]]["status"]
+    if status != "abandoned":
+        raise AssertionError("放弃后退席应结清未结回单")
+    # 新台凭真实（未删改的）交席能力串尝试接手已结清回单，必须失败。
+    new = Bench("bench_d", lab.root)
+    nonce_d = new.create_challenge("handoff")
+    bundle_d = issue_correct_bundle(lab, cast, ids, "bench_d", nonce_d)
+    try:
+        new.accept_handoff(
+            code, bundle_d, old_bench=old,
+            resolve_card=lab.resolve_card, verify_identity=lab.verify_identity,
+            receipt_book=lab.receipt_book,
+        )
+    except AuthorizationDenied as exc:
+        return str(exc)
+    raise AssertionError("已放弃结清的回单不应还能接手")
